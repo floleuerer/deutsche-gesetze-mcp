@@ -23,10 +23,15 @@ ENV DB_PATH=/app/data/laws.db \
     HOST=0.0.0.0 \
     PORT=8001 \
     TRANSPORT=streamable-http \
+    MCP_PATH=/mcp \
+    MCP_STATELESS=true \
     SYNC_ON_STARTUP=true \
     AUTO_UPDATE_INTERVAL_HOURS=24
 
 VOLUME ["/app/data"]
 EXPOSE 8001
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD python -c "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"PORT\", \"8001\")}/health', timeout=3)" || exit 1
 
 CMD ["deutsche-gesetze-mcp"]

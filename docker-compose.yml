@@ -13,6 +13,8 @@ services:
       HOST: 0.0.0.0
       PORT: 8001
       TRANSPORT: streamable-http
+      MCP_PATH: ${MCP_PATH:-/mcp}
+      MCP_STATELESS: ${MCP_STATELESS:-true}
       SYNC_ON_STARTUP: ${SYNC_ON_STARTUP:-true}
       AUTO_UPDATE_INTERVAL_HOURS: ${AUTO_UPDATE_INTERVAL_HOURS:-24}
     volumes:

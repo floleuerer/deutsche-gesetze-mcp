@@ -39,7 +39,7 @@ Ein [Model Context Protocol (MCP)](https://modelcontextprotocol.io) Server für 
 
 3. **MCP Server starten:**
 
-   *HTTP (Standard, `http://localhost:8001/mcp`):*
+   *HTTP (Standard, `http://localhost:8001/mcp`, Health-Check unter `GET http://localhost:8001/health`):*
    ```bash
    uv run deutsche-gesetze-mcp
    ```
@@ -95,6 +95,8 @@ Alle Einstellungen können über Umgebungsvariablen oder eine `.env`-Datei geset
 | `TRANSPORT` | MCP-Transport (`streamable-http` oder `stdio`). | `streamable-http` |
 | `HOST` | Bind-Host für HTTP-Transport. | `0.0.0.0` |
 | `PORT` | Port für HTTP-Transport. | `8001` |
+| `MCP_PATH` | HTTP-Endpunktpfad für Streamable HTTP MCP. | `/mcp` |
+| `MCP_STATELESS` | Zustandsloser HTTP-Betrieb (`true` empfohlen für Docker/Proxies). | `true` |
 | `SYNC_LAWS` | Optionale JSON-Liste von Slugs (z.B. `["bgb","gg"]`). Leer = alle Gesetze. | `None` |
 | `SYNC_ON_STARTUP` | Synchronisiert beim Start automatisch, falls die DB leer ist. | `false` (`true` in Docker) |
 | `AUTO_UPDATE_INTERVAL_HOURS` | Intervall in Stunden für automatische Hintergrund-Updates (`0` = aus). | `0` (`24` in Docker) |

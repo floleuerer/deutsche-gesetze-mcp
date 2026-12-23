@@ -1,4 +1,4 @@
-"""FastMCP server exposing German federal laws from the local SQLite + FTS5 database."""
+"""Official MCP v2 server exposing German federal laws from the local SQLite + FTS5 database."""
 
 from __future__ import annotations
 
@@ -6,16 +6,22 @@ import asyncio
 import json
 import logging
 from contextlib import asynccontextmanager
-from pathlib import Path
-from typing import AsyncIterator
+from typing import Annotated, Any, AsyncIterator
 
 from mcp.server.mcpserver import MCPServer
+from mcp.types import ToolAnnotations
+from pydantic import Field
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 
 from deutsche_gesetze_mcp.config import Settings, settings as default_settings
 from deutsche_gesetze_mcp.database import LawDatabase
 from deutsche_gesetze_mcp.updater import LawUpdater
 
 logger = logging.getLogger(__name__)
+
+READ_ONLY_ANNOTATIONS = ToolAnnotations(read_only_hint=True)
 
 
 SERVER_DESCRIPTION = (
@@ -44,10 +50,6 @@ Search & research best practices:
 """
 
 
-def _to_json(payload: object) -> str:
-    return json.dumps(payload, ensure_ascii=False, indent=2)
-
-
 def create_server(
     db: LawDatabase | None = None,
     cfg: Settings | None = None,
@@ -55,10 +57,16 @@ def create_server(
     """Create and configure the Deutsche Gesetze MCPServer."""
     cfg = cfg or default_settings
     owns_db = db is None
-    database = db or LawDatabase(cfg.db_path)
+    db_holder: list[LawDatabase | None] = [db]
+
+    def get_db() -> LawDatabase:
+        if db_holder[0] is None:
+            db_holder[0] = LawDatabase(cfg.db_path)
+        return db_holder[0]
 
     @asynccontextmanager
     async def lifespan(_app: MCPServer) -> AsyncIterator[None]:
+        database = get_db()
         updater = LawUpdater(
             database,
             toc_url=cfg.toc_url,
@@ -102,8 +110,9 @@ def create_server(
                     await bg_task
                 except asyncio.CancelledError:
                     pass
-            if owns_db:
-                database.close()
+            if owns_db and db_holder[0] is not None:
+                db_holder[0].close()
+                db_holder[0] = None
 
     mcp = MCPServer(
         "deutsche-gesetze-mcp",
@@ -114,69 +123,133 @@ def create_server(
         lifespan=lifespan,
     )
 
-    @mcp.tool()
-    def get_lawlibrary(law: str | None = None, limit: int = 25) -> str:
+    @mcp.custom_route("/health", methods=["GET"])
+    async def health_check(_request: Request) -> JSONResponse:
+        """Health check endpoint returning database readiness and statistics."""
+        try:
+            db_status = get_db().get_status()
+            return JSONResponse(
+                {
+                    "status": "ok",
+                    "server": "deutsche-gesetze-mcp",
+                    "ready": True,
+                    "database": {
+                        "law_count": db_status.get("law_count", 0),
+                        "section_count": db_status.get("section_count", 0),
+                        "last_sync_at": db_status.get("last_sync_at"),
+                    },
+                },
+                status_code=200,
+            )
+        except Exception as exc:
+            return JSONResponse(
+                {
+                    "status": "degraded",
+                    "server": "deutsche-gesetze-mcp",
+                    "ready": False,
+                    "error": str(exc),
+                },
+                status_code=503,
+            )
+
+    @mcp.resource("laws://status")
+    def resource_database_status() -> str:
+        """Database statistics including number of laws, sections, and last sync timestamp."""
+        return json.dumps(get_db().get_status(), ensure_ascii=False, indent=2)
+
+    @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+    def get_lawlibrary(
+        law: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Optional German search term — abbreviation (e.g. 'BGB', 'GG', 'SGB V', 'StGB') "
+                    "or part of the German title (e.g. 'Grundgesetz', 'Mietrecht', 'Handelsgesetzbuch')."
+                )
+            ),
+        ] = None,
+        limit: Annotated[
+            int,
+            Field(ge=1, le=100, description="Maximum number of results to return (default 25, max 100)."),
+        ] = 25,
+    ) -> dict[str, Any]:
         """List or search available German federal laws by German abbreviation or title.
 
         Use this first when you need to verify a statute's exact abbreviation/slug
         before calling `get_law_toc`, `get_paragraph`, or `search_laws(laws=[...])`.
-
-        Args:
-            law: Optional German search term — abbreviation (e.g. 'BGB', 'GG', 'SGB V', 'StGB')
-                 or part of the German title (e.g. 'Grundgesetz', 'Mietrecht', 'Handelsgesetzbuch').
-            limit: Maximum number of results to return (default 25, max 100).
         """
+        database = get_db()
         clamped_limit = max(1, min(limit, 100))
         total = database.count_laws()
 
         if total == 0:
-            return _to_json(
-                {
-                    "error": "No laws loaded in database yet.",
-                    "hint": "Run `uv run deutsche-gesetze-sync` (or `--laws bgb stgb gg`) to populate the database.",
-                }
-            )
+            return {
+                "error": "No laws loaded in database yet.",
+                "hint": "Run `uv run deutsche-gesetze-sync` (or `--laws bgb stgb gg`) to populate the database.",
+            }
 
         if not law or not law.strip():
             if total > 50:
-                return _to_json(
-                    {
-                        "total_laws": total,
-                        "message": (
-                            f"Es sind {total} Gesetze in der Datenbank. Bitte übergib ein "
-                            "Gesetzeskürzel (z.B. 'BGB', 'GG', 'StGB', 'SGB V') oder einen "
-                            "Titelbegriff als `law` Parameter."
-                        ),
-                        "sample": database.find_laws(None, limit=min(clamped_limit, 20)),
-                    }
-                )
-            return _to_json(database.find_laws(None, limit=clamped_limit))
+                sample = database.find_laws(None, limit=min(clamped_limit, 20))
+                return {
+                    "total_laws": total,
+                    "returned": len(sample),
+                    "message": (
+                        f"Es sind {total} Gesetze in der Datenbank. Bitte übergib ein "
+                        "Gesetzeskürzel (z.B. 'BGB', 'GG', 'StGB', 'SGB V') oder einen "
+                        "Titelbegriff als `law` Parameter."
+                    ),
+                    "laws": sample,
+                }
+            laws = database.find_laws(None, limit=clamped_limit)
+            return {
+                "total_laws": total,
+                "returned": len(laws),
+                "laws": laws,
+            }
 
         matches = database.find_laws(law, limit=clamped_limit)
-        return _to_json(matches)
+        return {
+            "total_laws": total,
+            "returned": len(matches),
+            "laws": matches,
+        }
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     def get_paragraph(
-        law: str,
-        paragraph: str,
-        absatz: str | None = None,
-        query: str | None = None,
-        offset: int = 0,
-        max_chars: int = 20000,
-    ) -> str:
-        """Get the official text of a paragraph, article, or annex of a German law.
-
-        Args:
-            law: Law abbreviation or slug (e.g. 'BGB', 'GG', 'HGB', 'SGB V', 'GOZ', 'GOÄ', 'EGBGB').
-            paragraph: Section identifier (e.g. '823', '§ 823', '14a', 'Art 1', 'Art 229 § 1', 'Anlage 1').
-            absatz: Optional Absatz number to return only that subsection (e.g. '1', '2').
-            query: Optional filter term to narrow inside large sections/tables while keeping headings
-                   and table headers (e.g. GOZ Anlage 1 with query='1040' or RVG Anlage 1 with query='2300').
-            offset: Optional character offset for paginating very large sections (default 0).
-            max_chars: Maximum characters returned per call (default 20000).
-        """
+        law: Annotated[
+            str,
+            Field(description="Law abbreviation or slug (e.g. 'BGB', 'GG', 'HGB', 'SGB V', 'GOZ', 'GOÄ', 'EGBGB')."),
+        ],
+        paragraph: Annotated[
+            str,
+            Field(description="Section identifier (e.g. '823', '§ 823', '14a', 'Art 1', 'Art 229 § 1', 'Anlage 1')."),
+        ],
+        absatz: Annotated[
+            str | None,
+            Field(description="Optional Absatz number to return only that subsection (e.g. '1', '2')."),
+        ] = None,
+        query: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Optional filter term to narrow inside large sections/tables while keeping headings "
+                    "and table headers (e.g. GOZ Anlage 1 with query='1040' or RVG Anlage 1 with query='2300')."
+                )
+            ),
+        ] = None,
+        offset: Annotated[
+            int,
+            Field(ge=0, description="Optional character offset for paginating very large sections (default 0)."),
+        ] = 0,
+        max_chars: Annotated[
+            int,
+            Field(ge=0, description="Maximum characters returned per call (default 20000)."),
+        ] = 20000,
+    ) -> dict[str, Any]:
+        """Get the official text of a paragraph, article, or annex of a German law."""
         try:
-            result = database.get_section(
+            return get_db().get_section(
                 law,
                 paragraph,
                 absatz=absatz,
@@ -184,29 +257,48 @@ def create_server(
                 offset=offset,
                 max_chars=max_chars,
             )
-            return _to_json(result)
         except KeyError as exc:
-            return _to_json({"error": str(exc)})
+            return {"error": str(exc)}
 
-    @mcp.tool()
-    def get_law_toc(law: str) -> str:
-        """Get metadata (Stand, Ausfertigungsdatum, Fundstelle) and table of contents of a German law.
-
-        Args:
-            law: Law abbreviation or slug (e.g. 'BGB', 'GG', 'StGB').
-        """
+    @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+    def get_law_toc(
+        law: Annotated[
+            str,
+            Field(description="Law abbreviation or slug (e.g. 'BGB', 'GG', 'StGB')."),
+        ],
+    ) -> dict[str, Any]:
+        """Get metadata (Stand, Ausfertigungsdatum, Fundstelle) and table of contents of a German law."""
         try:
-            result = database.get_law_toc(law)
-            return _to_json(result)
+            return get_db().get_law_toc(law)
         except KeyError as exc:
-            return _to_json({"error": str(exc)})
+            return {"error": str(exc)}
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     def search_laws(
-        query: str,
-        laws: list[str] | None = None,
-        limit: int = 20,
-    ) -> str:
+        query: Annotated[
+            str,
+            Field(
+                description=(
+                    "Concise German keyword query (1-4 core terms work best), e.g. "
+                    "'Schadensersatz', '\"wichtiger Grund\" Kündigung', 'Mangel OR Sachmangel', "
+                    "'Verjährung* NOT Straftat'."
+                )
+            ),
+        ],
+        laws: Annotated[
+            list[str] | None,
+            Field(
+                description=(
+                    "Optional list of law codes/slugs to filter in SQL before ranking "
+                    "(e.g. ['BGB', 'HGB']). Always pass this when the relevant statute is known."
+                )
+            ),
+        ] = None,
+        limit: Annotated[
+            int,
+            Field(ge=1, le=100, description="Maximum number of results to return (default 20, max 100)."),
+        ] = 20,
+    ) -> dict[str, Any]:
         """German-stemmed BM25 full-text search across German federal laws.
 
         All laws are in German; always pass concise German legal keywords (not full sentences).
@@ -220,27 +312,41 @@ def create_server(
           and automatic BM25 `OR` fallback if a multi-word `AND` query has zero exact hits.
         - Explicit syntax supported: `"exact phrases"`, `AND` / `OR` / `NOT`, and `prefix*`.
         - Ranks matches in section titles (`titel`) and citations (`enbez`) higher than body text.
-
-        Args:
-            query: Concise German keyword query (1-4 core terms work best), e.g.
-                   'Schadensersatz', '"wichtiger Grund" Kündigung', 'Mangel OR Sachmangel',
-                   'Verjährung* NOT Straftat'.
-            laws: Optional list of law codes/slugs to filter in SQL before ranking
-                  (e.g. ['BGB', 'HGB']). Always pass this when the relevant statute is known.
-            limit: Maximum number of results to return (default 20, max 100).
         """
         try:
-            results = database.search(query, laws=laws, limit=limit)
-            return _to_json(results)
+            results = get_db().search(query, laws=laws, limit=limit)
+            return {
+                "query": query,
+                "returned": len(results),
+                "results": results,
+            }
         except KeyError as exc:
-            return _to_json({"error": str(exc)})
+            return {"error": str(exc)}
 
-    @mcp.tool()
-    def get_database_status() -> str:
+    @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+    def get_database_status() -> dict[str, Any]:
         """Return database statistics including number of laws, sections, and last sync timestamp."""
-        return _to_json(database.get_status())
+        return get_db().get_status()
 
     return mcp
+
+
+def create_app(
+    db: LawDatabase | None = None,
+    cfg: Settings | None = None,
+) -> Starlette:
+    """Create the Streamable HTTP Starlette ASGI application."""
+    cfg = cfg or default_settings
+    server = create_server(db=db, cfg=cfg)
+    return server.streamable_http_app(
+        streamable_http_path=cfg.mcp_path,
+        stateless_http=cfg.mcp_stateless,
+        host=cfg.host,
+    )
+
+
+# Export ASGI app for direct deployment with uvicorn (`uvicorn deutsche_gesetze_mcp.server:app`)
+app = create_app()
 
 
 def run_server(cfg: Settings | None = None) -> None:
@@ -251,7 +357,8 @@ def run_server(cfg: Settings | None = None) -> None:
             transport="streamable-http",
             host=cfg.host,
             port=cfg.port,
-            stateless_http=True,
+            streamable_http_path=cfg.mcp_path,
+            stateless_http=cfg.mcp_stateless,
         )
     else:
         server.run(transport="stdio")

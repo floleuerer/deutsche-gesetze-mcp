@@ -130,6 +130,18 @@ def serve_main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument("--host", default=None, help="Bind host for HTTP transport")
     parser.add_argument("--port", type=int, default=None, help="Bind port for HTTP transport")
+    parser.add_argument("--path", default=None, help="HTTP endpoint path (default: /mcp)")
+    parser.add_argument(
+        "--stateless",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Run Streamable HTTP in stateless mode (default: True; pass --no-stateless or --stateful for sessions)",
+    )
+    parser.add_argument(
+        "--stateful",
+        action="store_true",
+        help="Alias for --no-stateless (enable in-memory MCP session tracking)",
+    )
     parser.add_argument(
         "--sync-on-startup",
         action="store_true",
@@ -153,6 +165,12 @@ def serve_main(argv: list[str] | None = None) -> None:
         overrides["host"] = args.host
     if args.port is not None:
         overrides["port"] = args.port
+    if args.path is not None:
+        overrides["mcp_path"] = args.path
+    if args.stateful:
+        overrides["mcp_stateless"] = False
+    elif args.stateless is not None:
+        overrides["mcp_stateless"] = args.stateless
     if args.sync_on_startup is not None:
         overrides["sync_on_startup"] = args.sync_on_startup
     if args.auto_update_hours is not None:
