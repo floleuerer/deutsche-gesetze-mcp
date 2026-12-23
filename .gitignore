@@ -1,5 +1,7 @@
 .python-version
 _test/
+data/
+prepare_data/gesetze-tools/
 .DS_Store
 .adk
 

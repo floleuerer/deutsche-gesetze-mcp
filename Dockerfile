@@ -1,12 +1,32 @@
 FROM python:3.12-slim
 
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+
 WORKDIR /app
 
-RUN apt-get update && apt-get -y install git
-RUN git clone https://github.com/bundestag/gesetze.git
+ENV UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_NO_CACHE=1 \
+    UV_PYTHON_DOWNLOADS=never \
+    PATH="/app/.venv/bin:$PATH"
 
-COPY mcp/ .
+# Install dependencies first for better Docker layer caching
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev --no-install-project
 
-RUN pip install --no-cache-dir -r requirements.txt
+# Copy project files and install the package
+COPY README.md LICENSE ./
+COPY src/ ./src/
+RUN uv sync --frozen --no-dev --no-editable
 
-CMD ["python", "server.py"]
+ENV DB_PATH=/app/data/laws.db \
+    HOST=0.0.0.0 \
+    PORT=8001 \
+    TRANSPORT=streamable-http \
+    SYNC_ON_STARTUP=true \
+    AUTO_UPDATE_INTERVAL_HOURS=24
+
+VOLUME ["/app/data"]
+EXPOSE 8001
+
+CMD ["deutsche-gesetze-mcp"]

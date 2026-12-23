@@ -1,0 +1,19 @@
+services:
+  deutsche-gesetze-mcp:
+    build: .
+    container_name: deutsche-gesetze-mcp
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8001}:8001"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DB_PATH: /app/data/laws.db
+      HOST: 0.0.0.0
+      PORT: 8001
+      TRANSPORT: streamable-http
+      SYNC_ON_STARTUP: ${SYNC_ON_STARTUP:-true}
+      AUTO_UPDATE_INTERVAL_HOURS: ${AUTO_UPDATE_INTERVAL_HOURS:-24}
+    volumes:
+      - ./data:/app/data
